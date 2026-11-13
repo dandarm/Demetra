@@ -19,6 +19,10 @@ from pathlib import Path
 from threading import local
 from typing import Dict, Iterable, List, Tuple
 
+from dotenv import load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 import eumdac
 import gcsfs
 import imageio.v2 as imageio
@@ -28,8 +32,6 @@ import requests
 import xarray as xr
 from dask.distributed import Client, LocalCluster
 
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 AIRMAss_OUTPUT_ROOT_DEFAULT = REPO_ROOT / "output"
 PYTHON_EXEC_DEFAULT = Path(sys.executable)
 PUBLIC_BUCKET_BASE = (
@@ -581,12 +583,20 @@ def download_products_from_eumetsat(
     datastore = eumdac.DataStore(token)
     collection = datastore.get_collection(collection_id)
 
-    products = list(
-        collection.search(
-            dtstart=requested_start.to_pydatetime(),
-            dtend=requested_end.to_pydatetime(),
+    try:
+        products = list(
+            collection.search(
+                dtstart=requested_start.to_pydatetime(),
+                dtend=requested_end.to_pydatetime(),
+            )
         )
-    )
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in {401, 403}:
+            raise RuntimeError(
+                "EUMETSAT ha rifiutato le credenziali. Verifica "
+                "EUMETSAT_CONSUMER_KEY e EUMETSAT_CONSUMER_SECRET nel file .env."
+            ) from exc
+        raise
     product_ids = [str(p) for p in products]
     LOG.info(
         "Prodotti EUMETSAT trovati in %s per %s -> %s: %d",
@@ -860,6 +870,7 @@ def preflight(args: argparse.Namespace, output_root: Path) -> None:
 
 def main() -> int:
     args = parse_args()
+    load_dotenv(REPO_ROOT / ".env")
 
     requested_start = parse_user_datetime(args.start, is_end=False)
     requested_end = parse_user_datetime(args.end, is_end=True)

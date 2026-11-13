@@ -22,6 +22,10 @@ from pathlib import Path
 from threading import local
 from typing import Iterable
 
+from dotenv import load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 import eumdac
 import requests
 
@@ -202,7 +206,15 @@ def search_products(
     datastore = eumdac.DataStore(token)
     collection = datastore.get_collection(collection_id)
 
-    products = list(collection.search(dtstart=start_dt, dtend=end_dt))
+    try:
+        products = list(collection.search(dtstart=start_dt, dtend=end_dt))
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in {401, 403}:
+            raise RuntimeError(
+                "EUMETSAT ha rifiutato le credenziali. Verifica "
+                "EUMETSAT_CONSUMER_KEY e EUMETSAT_CONSUMER_SECRET nel file .env."
+            ) from exc
+        raise
     product_ids = sort_product_ids(str(product) for product in products)
     LOG.info(
         "Prodotti trovati in %s per %s -> %s: %d",
@@ -368,6 +380,7 @@ def write_manifest(manifest_path: Path, zip_paths: Iterable[Path]) -> None:
 
 def main() -> int:
     args = parse_args()
+    load_dotenv(REPO_ROOT / ".env")
     setup_logging(args.log_level)
 
     start_dt = parse_user_datetime(args.start, is_end=False)

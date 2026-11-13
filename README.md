@@ -138,6 +138,15 @@ python scripts/download_and_track_range.py \
   --output_root output
 ```
 
+In alternativa, creare il file `.env` nella root del repository. Il file è
+caricato automaticamente dagli script di download e deve avere una riga per
+ciascuna variabile, senza parentesi angolari:
+
+```dotenv
+EUMETSAT_CONSUMER_KEY=your_consumer_key
+EUMETSAT_CONSUMER_SECRET=your_consumer_secret
+```
+
 Su Windows, con `.venv` attivo, usare PowerShell:
 
 ```powershell
