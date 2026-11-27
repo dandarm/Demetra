@@ -165,6 +165,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--firstpass-num-workers", type=int, default=0)
     parser.add_argument("--tracking-batch-size", type=int, default=1)
     parser.add_argument("--tracking-num-workers", type=int, default=0)
+    parser.add_argument("--tracking-extra-crops", type=int, choices=(0, 4, 8), default=0,
+                        help="Numero di crop radiali aggiuntivi per ogni clip positiva.")
+    parser.add_argument("--tracking-crop-radius-px", type=int, default=80,
+                        help="Spostamento in pixel dei crop radiali rispetto a quello centrale.")
+    parser.add_argument("--tracking-selection", choices=("consensus", "history"), default="consensus")
     parser.add_argument(
         "--ffmpeg-path",
         default=None,
@@ -792,6 +797,9 @@ def run_inference_pipeline(
     tracking_batch_size: int,
     tracking_num_workers: int,
     ffmpeg_path: str | None,
+    tracking_extra_crops: int = 0,
+    tracking_crop_radius_px: int = 80,
+    tracking_selection: str = "consensus",
 ) -> None:
     cmd = [
         python_exec,
@@ -816,6 +824,10 @@ def run_inference_pipeline(
         "--tracking-num-workers",
         str(tracking_num_workers),
     ]
+    if tracking_extra_crops:
+        cmd.extend(["--tracking-extra-crops", str(tracking_extra_crops),
+                    "--tracking-crop-radius-px", str(tracking_crop_radius_px),
+                    "--tracking-selection", tracking_selection])
     if manos_file is not None:
         cmd.extend(["--manos_file", str(manos_file)])
     if force:
@@ -833,6 +845,10 @@ def preflight(args: argparse.Namespace, output_root: Path) -> None:
     output_root.mkdir(parents=True, exist_ok=True)
     if args.min_free_gib < 0:
         raise ValueError("--min-free-gib non puo essere negativo.")
+    if args.tracking_extra_crops and args.tracking_crop_radius_px <= 0:
+        raise ValueError("--tracking-crop-radius-px deve essere positivo con i crop radiali.")
+    if args.tracking_selection == "history" and not args.tracking_extra_crops:
+        raise ValueError("La selezione history richiede crop radiali.")
     if min(args.firstpass_batch_size, args.tracking_batch_size) <= 0:
         raise ValueError("I batch size devono essere maggiori di zero.")
     if min(args.firstpass_num_workers, args.tracking_num_workers, args.dask_workers) < 0:
@@ -1029,6 +1045,9 @@ def main() -> int:
         firstpass_num_workers=args.firstpass_num_workers,
         tracking_batch_size=args.tracking_batch_size,
         tracking_num_workers=args.tracking_num_workers,
+        tracking_extra_crops=args.tracking_extra_crops,
+        tracking_crop_radius_px=args.tracking_crop_radius_px,
+        tracking_selection=args.tracking_selection,
         ffmpeg_path=args.ffmpeg_path,
     )
 

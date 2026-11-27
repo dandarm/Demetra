@@ -42,6 +42,7 @@ from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader, DistributedSampler
 
 import utils
+from tracking_crops import radial_candidates, select_sequence
 from arguments import prepare_tracking_args
 from dataset.datasets import MedicanesTrackDataset
 import engine_for_tracking as tracking_engine
@@ -83,6 +84,26 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--input_dir", required=True, help="Cartella immagini originali full-resolution.")
     parser.add_argument("--output_dir", required=True, help="Cartella output della pipeline.")
+    parser.add_argument(
+        "--input_start",
+        default=None,
+        help="Primo timestamp da includere (YYYY-MM-DD HH:MM), per dataset condivisi per mese.",
+    )
+    parser.add_argument(
+        "--input_end",
+        default=None,
+        help="Ultimo timestamp da includere (YYYY-MM-DD HH:MM), inclusivo.",
+    )
+    parser.add_argument(
+        "--output_start",
+        default=None,
+        help="Primo timestamp della traccia/video; i frame precedenti restano disponibili come contesto.",
+    )
+    parser.add_argument(
+        "--output_end",
+        default=None,
+        help="Ultimo timestamp della traccia/video, inclusivo.",
+    )
     parser.add_argument(
         "--firstpass_model_path",
         default=str(FIRSTPASS_MODEL_DEFAULT),
@@ -160,6 +181,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Tau per soft-argmax first-pass (opzionale).",
     )
+    parser.add_argument("--tracking-extra-crops", type=int, choices=(0, 4, 8), default=0,
+                        help="Aggiunge quattro crop cardinali, con 8 anche le diagonali.")
+    parser.add_argument("--tracking-selection", choices=("consensus", "history"), default="consensus",
+                        help="Selezione offline per consenso o causale dalla traccia precedente.")
+    parser.add_argument("--tracking-crop-radius-px", type=int, default=80,
+                        help="Distanza in pixel tra il centro e i crop radiali.")
     parser.add_argument(
         "--standard_tiling",
         action=argparse.BooleanOptionalAction,
@@ -212,12 +239,6 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=10.0,
         help="Frame rate del video finale (default: 10).",
-    )
-    parser.add_argument(
-        "--video-frame-stride",
-        type=int,
-        default=1,
-        help="Usa un frame ogni N nel video finale (default: 1, nessun campionamento).",
     )
     parser.add_argument(
         "--video-duration-seconds",
@@ -283,7 +304,11 @@ def _parse_datetime_from_filename(path: Path) -> Optional[pd.Timestamp]:
     return pd.Timestamp(dt)
 
 
-def _collect_frames(input_dir: Path) -> pd.DataFrame:
+def _collect_frames(
+    input_dir: Path,
+    start_time: Optional[pd.Timestamp] = None,
+    end_time: Optional[pd.Timestamp] = None,
+) -> pd.DataFrame:
     rows: List[Dict[str, object]] = []
     skipped = 0
     for p in sorted(input_dir.rglob("*")):
@@ -292,6 +317,8 @@ def _collect_frames(input_dir: Path) -> pd.DataFrame:
         dt = _parse_datetime_from_filename(p)
         if dt is None:
             skipped += 1
+            continue
+        if (start_time is not None and dt < start_time) or (end_time is not None and dt > end_time):
             continue
         rows.append({"orig_path": str(p.resolve()), "datetime": dt})
     if not rows:
@@ -308,6 +335,36 @@ def _collect_frames(input_dir: Path) -> pd.DataFrame:
         f"({df['datetime'].min()} -> {df['datetime'].max()})"
     )
     return df
+
+
+def _select_output_window(
+    frames_df: pd.DataFrame,
+    candidates_df: pd.DataFrame,
+    start_time: Optional[pd.Timestamp],
+    end_time: Optional[pd.Timestamp],
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Keep context in inference, but expose only the requested time window."""
+    frames = frames_df.copy()
+    candidates = candidates_df.copy()
+    for bound, label in ((start_time, "--output_start"), (end_time, "--output_end")):
+        if bound is None:
+            continue
+        if not frames["datetime"].eq(bound).any():
+            raise RuntimeError(f"{label}={bound} non corrisponde a un frame di input.")
+        if not candidates["end_datetime"].eq(bound).any():
+            raise RuntimeError(
+                f"{label}={bound} non ha una clip completa: servono "
+                f"{num_frames - 1} frame precedenti a 5 minuti."
+            )
+    if start_time is not None:
+        frames = frames[frames["datetime"] >= start_time]
+        candidates = candidates[candidates["end_datetime"] >= start_time]
+    if end_time is not None:
+        frames = frames[frames["datetime"] <= end_time]
+        candidates = candidates[candidates["end_datetime"] <= end_time]
+    if frames.empty or candidates.empty:
+        raise RuntimeError("La finestra di output non contiene frame e clip validi.")
+    return frames.reset_index(drop=True), candidates.reset_index(drop=True)
 
 
 def _make_stretched_manifest(
@@ -393,6 +450,7 @@ def _clear_prediction_cache(output_dir: Path, video_name: str) -> None:
         output_dir / "_tmp_tracking_inference_predictions_tiles.csv",
         output_dir / "_tmp_tracking_inference_dataset.csv",
         output_dir / "tracking_inference_predictions.csv",
+        output_dir / "selected_tracking_crops.csv",
         output_dir / f"{video_name}.mp4",
     ]
     dirs_to_remove = [
@@ -660,6 +718,11 @@ def _create_tile_folders(
         shutil.rmtree(tile_root)
     tile_root.mkdir(parents=True, exist_ok=True)
 
+    @lru_cache(maxsize=num_frames)
+    def load_rgb(path):
+        with Image.open(path) as image:
+            return image.convert("RGB")
+
     created: List[Path] = []
     for row in candidates_df.itertuples(index=False):
         if int(row.is_positive) != 1:
@@ -680,13 +743,8 @@ def _create_tile_folders(
 
         for idx, frame_path in enumerate(frame_paths):
             src = Path(frame_path)
-            if not src.exists():
-                continue
-            with Image.open(src) as img:
-                img = img.convert("RGB")
-                tile = img.crop((offset_x, offset_y, offset_x + tile_size, offset_y + tile_size))
-                out_name = folder / f"img_{idx + 1:05d}.png"
-                tile.save(out_name)
+            tile = load_rgb(src).crop((offset_x, offset_y, offset_x + tile_size, offset_y + tile_size))
+            tile.save(folder / f"img_{idx + 1:05d}.png", compress_level=1)
         created.append(folder)
     return created
 
@@ -1257,7 +1315,6 @@ def _render_firstpass_roi_frames(
     frames_dir: Path,
     video_coastlines: bool,
     video_tracking_dot_only: bool,
-    video_frame_stride: int,
 ) -> int:
     if cv2 is None:
         raise RuntimeError("OpenCV (cv2) non disponibile. Installa opencv-python nell'ambiente.")
@@ -1327,8 +1384,7 @@ def _render_firstpass_roi_frames(
         track_rec = track_by_tile.get(folder_name)
         if track_rec is None:
             track_rec = track_by_time.get(ts)
-        if track_rec is None:
-            track_rec = track_by_time.get(ts.round("h"))
+
         track_x = np.nan if track_rec is None else pd.to_numeric(track_rec.get("pred_x_global"), errors="coerce")
         track_y = np.nan if track_rec is None else pd.to_numeric(track_rec.get("pred_y_global"), errors="coerce")
 
@@ -1394,9 +1450,7 @@ def _render_firstpass_roi_frames(
         render_df["gt_x_manos"] = np.nan
         render_df["gt_y_manos"] = np.nan
 
-    for input_idx, row in enumerate(render_df.itertuples(index=False)):
-        if input_idx % video_frame_stride != 0:
-            continue
+    for row in render_df.itertuples(index=False):
         img_path = Path(str(row.frame_path))
         if not img_path.exists():
             continue
@@ -1552,7 +1606,6 @@ def _make_firstpass_roi_video(
             frames_dir=frames_dir,
             video_coastlines=bool(args_cli.video_coastlines),
             video_tracking_dot_only=bool(args_cli.video_tracking_dot_only),
-            video_frame_stride=int(args_cli.video_frame_stride),
         )
         if n_frames == 0:
             raise RuntimeError("Nessun frame renderizzato per il video ROI first-pass.")
@@ -1564,7 +1617,7 @@ def _make_firstpass_roi_video(
     if args_cli.video_duration_seconds is not None:
         video_fps = float(frame_count) / float(args_cli.video_duration_seconds)
         print(
-            f"[INFO] Video campionato: {frame_count} frame, "
+            f"[INFO] Video completo: {frame_count} frame, "
             f"durata {args_cli.video_duration_seconds:g} s, fps {video_fps:.6f}"
         )
 
@@ -1579,6 +1632,10 @@ def _make_firstpass_roi_video(
 
 def main() -> None:
     args_cli = parse_args()
+    if args_cli.tracking_selection == "history" and not args_cli.tracking_extra_crops:
+        raise ValueError("La selezione history richiede crop radiali.")
+    if args_cli.tracking_extra_crops and (args_cli.standard_tiling or args_cli.tracking_crop_radius_px <= 0):
+        raise ValueError("I crop radiali richiedono crop centrato e raggio positivo.")
     if args_cli.end_on_hour is not None:
         print(
             "[WARN] --end_on_hour/--no-end_on_hour e' deprecato e ignorato: "
@@ -1588,10 +1645,16 @@ def main() -> None:
         raise RuntimeError("--only_video richiede --make_video.")
     if args_cli.only_video and args_cli.force:
         raise RuntimeError("--force non e' compatibile con --only_video.")
-    if args_cli.video_frame_stride <= 0:
-        raise RuntimeError("--video-frame-stride deve essere maggiore di zero.")
     if args_cli.video_duration_seconds is not None and args_cli.video_duration_seconds <= 0:
         raise RuntimeError("--video-duration-seconds deve essere maggiore di zero.")
+    input_start = pd.Timestamp(args_cli.input_start) if args_cli.input_start else None
+    input_end = pd.Timestamp(args_cli.input_end) if args_cli.input_end else None
+    output_start = pd.Timestamp(args_cli.output_start) if args_cli.output_start else None
+    output_end = pd.Timestamp(args_cli.output_end) if args_cli.output_end else None
+    if input_start is not None and input_end is not None and input_start > input_end:
+        raise RuntimeError("--input_start deve precedere --input_end.")
+    if output_start is not None and output_end is not None and output_start > output_end:
+        raise RuntimeError("--output_start deve precedere --output_end.")
     if args_cli.firstpass_batch_size <= 0 or args_cli.tracking_batch_size <= 0:
         raise RuntimeError("I batch size devono essere maggiori di zero.")
     if args_cli.firstpass_num_workers < 0 or args_cli.tracking_num_workers < 0:
@@ -1644,9 +1707,28 @@ def main() -> None:
     if args_cli.tracking_predictions_csv and not track_tiles_csv.is_file():
         raise FileNotFoundError(f"CSV tracking specificato non trovato: {track_tiles_csv}")
     final_time_csv = output_dir / "tracking_inference_predictions.csv"
+    selected_csv = output_dir / "selected_tracking_crops.csv"
 
     if args_cli.force:
         _clear_prediction_cache(output_dir=output_dir, video_name=args_cli.video_name)
+
+    geometry_file = output_dir / "tracking_crop_geometry.json"
+    geometry = {"extra_crops": args_cli.tracking_extra_crops,
+                "radius_px": args_cli.tracking_crop_radius_px if args_cli.tracking_extra_crops else 0}
+    if args_cli.tracking_extra_crops:
+        geometry["selection"] = {"consensus": "temporal_consensus_v1",
+                                 "history": "past_continuity_v1"}[args_cli.tracking_selection]
+    if not args_cli.force:
+        cached = json.loads(geometry_file.read_text()) if geometry_file.exists() else None
+        if (cached is not None and cached != geometry) or (
+            cached is None and args_cli.tracking_extra_crops and
+            any(p.exists() for p in (clip_candidates_csv, final_time_csv))
+        ):
+            raise ValueError("Geometria cache diversa: scegliere un output nuovo o --force.")
+    if args_cli.tracking_extra_crops or geometry_file.exists():
+        temporary = geometry_file.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(geometry))
+        temporary.replace(geometry_file)
 
     # Fast cache path: if final CSV exists, skip all prediction stages.
     if final_time_csv.exists():
@@ -1669,12 +1751,26 @@ def main() -> None:
                 "salto video (nessuna inferenza ricalcolata)."
             )
             return
-        frames_df = _collect_frames(Path(args_cli.input_dir).resolve())
-        clip_candidates = pd.read_csv(clip_candidates_csv, parse_dates=["end_datetime"])
+        frames_df = _collect_frames(Path(args_cli.input_dir).resolve(), input_start, input_end)
+        # A sub-window render must reuse the offline choice made on the full track.
+        candidates_source = selected_csv if args_cli.tracking_extra_crops else clip_candidates_csv
+        clip_candidates = pd.read_csv(candidates_source, parse_dates=["end_datetime"])
+        output_frames_df, clip_candidates = _select_output_window(
+            frames_df, clip_candidates, output_start, output_end
+        )
         track_df = pd.read_csv(track_tiles_csv) if track_tiles_csv.exists() else pd.DataFrame([])
+        if args_cli.tracking_extra_crops:
+            positive = clip_candidates.loc[clip_candidates.is_positive.eq(1)]
+            if not positive.empty:
+                _validate_tracking_tile_matches(positive, track_df)
+                positions = ["pred_x_global", "pred_y_global"]
+                lookup = track_df.assign(path=track_df.path.map(lambda p: Path(p).name))
+                actual = lookup.drop_duplicates("path").set_index("path").reindex(positive.tile_folder)
+                if not np.array_equal(actual[positions].to_numpy(), positive[positions].to_numpy()):
+                    raise ValueError("Predizioni diverse da quelle usate per il CSV finale.")
         video_path = _make_firstpass_roi_video(
             args_cli=args_cli,
-            frames_df=frames_df,
+            frames_df=output_frames_df,
             candidates_df=clip_candidates,
             tracking_df=track_df,
             output_dir=output_dir,
@@ -1701,7 +1797,7 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}") if torch.cuda.is_available() else torch.device("cpu")
 
     if rank == 0:
-        frames_df = _collect_frames(Path(args_cli.input_dir).resolve())
+        frames_df = _collect_frames(Path(args_cli.input_dir).resolve(), input_start, input_end)
         if firstpass_preds_csv.exists():
             print(f"[INFO] Predizioni first-pass gia presenti: {firstpass_preds_csv}")
             firstpass_df = pd.read_csv(firstpass_preds_csv, parse_dates=["datetime"])
@@ -1739,14 +1835,22 @@ def main() -> None:
             max_gap_minutes=float(args_cli.max_contiguous_gap_minutes),
             standard_tiling=bool(args_cli.standard_tiling),
         )
-        clip_candidates.to_csv(clip_candidates_csv, index=False)
-        created_folders = _create_tile_folders(
-            candidates_df=clip_candidates,
-            tile_root=tile_root,
+        output_frames_df, clip_candidates = _select_output_window(
+            frames_df, clip_candidates, output_start, output_end
         )
-        n_pos = int((clip_candidates["is_positive"] == 1).sum())
+        if args_cli.tracking_extra_crops:
+            with Image.open(frames_df.iloc[0]["orig_path"]) as image:
+                clip_candidates = radial_candidates(clip_candidates, args_cli.tracking_crop_radius_px,
+                                                    *image.size, tile_size, args_cli.tracking_extra_crops)
+        clip_candidates.to_csv(clip_candidates_csv, index=False)
+        if track_tiles_csv.exists():
+            _validate_tracking_tile_matches(clip_candidates, pd.read_csv(track_tiles_csv))
+            created_folders = []
+        else:
+            created_folders = _create_tile_folders(clip_candidates, tile_root)
+        n_pos = clip_candidates.loc[clip_candidates["is_positive"].eq(1), "end_datetime"].nunique()
         print(
-            f"[INFO] Clip candidate: {len(clip_candidates)} | "
+            f"[INFO] Clip candidate: {clip_candidates['end_datetime'].nunique()} | "
             f"positive first-pass: {n_pos} | tile create: {len(created_folders)} | "
             f"stride: {FIRSTPASS_CLIP_STRIDE_MINUTES} minuti"
         )
@@ -1793,6 +1897,10 @@ def main() -> None:
             track_df = pd.read_csv(track_tiles_csv)
         else:
             track_df = pd.DataFrame([])
+        if args_cli.tracking_extra_crops:
+            _validate_tracking_tile_matches(clip_candidates, track_df)
+            clip_candidates = select_sequence(clip_candidates, track_df, tile_size, args_cli.tracking_selection)
+            clip_candidates.to_csv(selected_csv, index=False)
         if final_time_csv.exists():
             print(f"[INFO] CSV finale timeframe gia presente: {final_time_csv} (salto rebuild)")
         else:
@@ -1806,7 +1914,7 @@ def main() -> None:
         if args_cli.make_video:
             video_path = _make_firstpass_roi_video(
                 args_cli=args_cli,
-                frames_df=frames_df,
+                frames_df=output_frames_df,
                 candidates_df=clip_candidates,
                 tracking_df=track_df,
                 output_dir=output_dir,
