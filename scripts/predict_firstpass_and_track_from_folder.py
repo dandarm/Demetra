@@ -183,8 +183,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--tracking-extra-crops", type=int, choices=(0, 4, 8), default=0,
                         help="Aggiunge quattro crop cardinali, con 8 anche le diagonali.")
-    parser.add_argument("--tracking-selection", choices=("consensus", "history"), default="consensus",
-                        help="Selezione offline per consenso o causale dalla traccia precedente.")
     parser.add_argument("--tracking-crop-radius-px", type=int, default=80,
                         help="Distanza in pixel tra il centro e i crop radiali.")
     parser.add_argument(
@@ -1632,8 +1630,6 @@ def _make_firstpass_roi_video(
 
 def main() -> None:
     args_cli = parse_args()
-    if args_cli.tracking_selection == "history" and not args_cli.tracking_extra_crops:
-        raise ValueError("La selezione history richiede crop radiali.")
     if args_cli.tracking_extra_crops and (args_cli.standard_tiling or args_cli.tracking_crop_radius_px <= 0):
         raise ValueError("I crop radiali richiedono crop centrato e raggio positivo.")
     if args_cli.end_on_hour is not None:
@@ -1716,8 +1712,7 @@ def main() -> None:
     geometry = {"extra_crops": args_cli.tracking_extra_crops,
                 "radius_px": args_cli.tracking_crop_radius_px if args_cli.tracking_extra_crops else 0}
     if args_cli.tracking_extra_crops:
-        geometry["selection"] = {"consensus": "temporal_consensus_v1",
-                                 "history": "past_continuity_v1"}[args_cli.tracking_selection]
+        geometry["selection"] = "past_continuity_v1"
     if not args_cli.force:
         cached = json.loads(geometry_file.read_text()) if geometry_file.exists() else None
         if (cached is not None and cached != geometry) or (
@@ -1752,7 +1747,7 @@ def main() -> None:
             )
             return
         frames_df = _collect_frames(Path(args_cli.input_dir).resolve(), input_start, input_end)
-        # A sub-window render must reuse the offline choice made on the full track.
+        # A sub-window render must reuse the choice made with the full preceding history.
         candidates_source = selected_csv if args_cli.tracking_extra_crops else clip_candidates_csv
         clip_candidates = pd.read_csv(candidates_source, parse_dates=["end_datetime"])
         output_frames_df, clip_candidates = _select_output_window(
@@ -1899,7 +1894,7 @@ def main() -> None:
             track_df = pd.DataFrame([])
         if args_cli.tracking_extra_crops:
             _validate_tracking_tile_matches(clip_candidates, track_df)
-            clip_candidates = select_sequence(clip_candidates, track_df, tile_size, args_cli.tracking_selection)
+            clip_candidates = select_sequence(clip_candidates, track_df, tile_size)
             clip_candidates.to_csv(selected_csv, index=False)
         if final_time_csv.exists():
             print(f"[INFO] CSV finale timeframe gia presente: {final_time_csv} (salto rebuild)")

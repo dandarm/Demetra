@@ -172,10 +172,12 @@ python scripts/predict_firstpass_and_track_from_folder.py   \
 --firstpass_threshold 0.2 \
 --make_video \
 --ffmpeg_path /path/to/ffmpeg/bin \
---standard_tiling \
+--tracking-extra-crops 8 --tracking-crop-radius-px 80 \
 --video_coastlines \
 --video_tracking_dot_only 
 ```
+
+Con i crop radiali il tracking usa la continuità passata. Il report riporta la geometria, gli argomenti CLI e il confronto su Jolina. [Report sul tracking radiale](reports/tracking_radiale.md)
 
 I file CSV LFS storici `all_manos_CL*.csv` non sono richiesti dal quick start
 né dall'inferenza. Sono stati esclusi dalla distribuzione per evitare che un

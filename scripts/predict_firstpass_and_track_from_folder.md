@@ -117,23 +117,9 @@ Le tile aggiuntive vengono riportate entro i bordi dell'immagine e i duplicati
 vengono scartati. Il default `--tracking-extra-crops 0` usa una sola tile.
 Per confrontare le modalità usare cartelle di output distinte.
 
-Il selettore predefinito `--tracking-selection consensus` lavora offline, in coordinate globali, su segmenti consecutivi a
-cinque minuti. A ogni istante considera i membri dei gruppi più numerosi in cui
-ogni coppia dista al massimo 20 pixel. Preferisce stime interne alla tile e
-vicine agli altri membri. Fra le alternative sceglie la sequenza a costo minimo
-per l'intero segmento, penalizzando gli spostamenti superiori a 20 pixel per passo.
-Ogni punto è una predizione effettiva di VideoMAE.
-
-In assenza di una coppia concorde, il crop centrale è il fallback. Se due istanti
-di consenso distanti al massimo 75 minuti delimitano il disaccordo, il selettore
-può usare anche gli altri crop in quell'intervallo. Un frame negativo o una
-lacuna interrompono il segmento. `selected_tracking_crops.csv` registra tile
-scelta, numero di voti (`support`) e motivo (`selection`). Le predizioni
-individuali restano in `_tmp_tracking_inference_predictions_tiles.csv`.
-
 ### Continuità con la traccia passata
 
-Con `--tracking-selection history`, il primo centro di ogni segmento viene
+Con 4 o 8 crop radiali la selezione è sempre causale. Il primo centro di ogni segmento viene
 scelto per consenso spaziale. Per i frame successivi si proietta il centro
 precedente di un passo, usando la mediana degli ultimi tre spostamenti
 disponibili (al massimo 20 pixel per passo). Ogni tile valida può vincere.
@@ -143,17 +129,17 @@ di 20 pixel dal bordo. Ogni altro centro entro 20 pixel riduce il costo di
 della tile vincente; la proiezione serve soltanto a scegliere la tile.
 Un'interruzione nella sequenza positiva azzera la storia.
 
-Per visualizzare due selezioni calcolate sulle stesse tile, salvare le run in
-cartelle distinte e usare il comando seguente dalla root del repository.
+Le stime individuali sono in `_tmp_tracking_inference_predictions_tiles.csv`.
+`selected_tracking_crops.csv` registra la tile scelta, il supporto e il motivo
+della scelta a ogni istante. Per osservare tutte le tile della stessa run:
 
 ```bash
-python scripts/render_tracking_crops.py \
-  --run-dir /percorso/consenso --history-dir /percorso/storia \
-  --output /percorso/confronto.mp4 --duration-seconds 15
+python scripts/render_tracking_crops.py --run-dir /percorso/run_radiale \
+  --output /percorso/crop_radiali.mp4 --duration-seconds 15
 ```
 
-`--start` e `--end` limitano la finestra visualizzata. I riquadri mostrano
-la geometria al timestamp corrente. Le linee colorate collegano le stime di
-una stessa direzione nella finestra visualizzata e si interrompono in caso di
-lacune. Il cerchio indica la selezione offline e la croce la selezione causale
-salvata sull'intera sequenza.
+`--start` e `--end` limitano la finestra visualizzata. I riquadri mostrano la
+geometria corrente, le linee collegano i punti di ciascuna direzione e la
+croce indica il centro selezionato usando la storia dell'intera run.
+
+[Studio di selezione radiale su Jolina](../reports/tracking_radiale.md)

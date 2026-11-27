@@ -74,45 +74,6 @@ def _frame_options(group, size, tolerance):
     return group.index.to_numpy()[valid], xy[valid], costs, 1
 
 
-def _solve_segment(data, groups, size):
-    """Minimum-cost sequence of real tile predictions on one uninterrupted detection."""
-    options = [_frame_options(group, size, 20) for group in groups]
-    supported = np.array([item[3] >= 2 for item in options])
-    parents = []
-    prev_xy = prev_costs = None
-    # A bounded interior disagreement may be resolved from both ends offline.
-    # Use the 75-minute span already observed by one VideoMAE clip as the limit.
-    anchors = np.flatnonzero(supported)
-    for i, (ids, xy, costs, support) in enumerate(options):
-        if support == 1:
-            right = np.searchsorted(anchors, i)
-            if right == 0 or right == len(anchors) or anchors[right] - anchors[right - 1] > 15:
-                central = groups[i].index[groups[i].crop_role.eq('center')][0]
-                mask = ids == central
-                ids, xy, costs = ids[mask], xy[mask], costs[mask]
-        if prev_xy is not None:
-            travel = np.linalg.norm(prev_xy[:, None] - xy[None, :], axis=2)
-            # Penalize large discontinuities faster than ordinary displacement.
-            transitions = prev_costs[:, None] + travel + np.maximum(0, travel - 20)**2 / 20
-            best = transitions.argmin(axis=0)
-            costs = costs + transitions[best, np.arange(len(ids))]
-        else:
-            best = np.zeros(len(ids), dtype=int)
-        parents.append((ids, best, support))
-        prev_xy, prev_costs = xy, costs
-
-    pick = int(prev_costs.argmin())
-    selected = []
-    for ids, best, support in reversed(parents):
-        idx = ids[pick]
-        status = 'temporal_consensus' if support > 1 else (
-            'central_fallback' if data.at[idx, 'crop_role'] == 'center' else 'temporal_fallback')
-        data.loc[idx, ['support', 'selection']] = [support, status]
-        selected.append(idx)
-        pick = best[pick]
-    return selected
-
-
 def _select_from_history(data, groups, size):
     """Choose a real detection using only this frame and earlier selections."""
     keep = []
@@ -156,25 +117,10 @@ def _select_from_history(data, groups, size):
     return keep
 
 
-def select_sequence(candidates, tracking, size, method='consensus'):
+def select_sequence(candidates, tracking, size):
     data = _join_predictions(candidates, tracking)
     keep = data.index[data.is_positive.eq(0)].tolist()
     positive = data[data.is_positive.eq(1)]
     groups = [g for _, g in positive.groupby('end_datetime', sort=True)]
-    if method == 'history':
-        keep.extend(_select_from_history(data, groups, size))
-        return data.loc[keep].sort_values('end_datetime').reset_index(drop=True)
-    if method != 'consensus':
-        raise ValueError(f'Unknown tracking selection: {method}')
-    segment = []
-    previous = None
-    for group in groups:
-        ts = pd.Timestamp(group.end_datetime.iloc[0])
-        if segment and ts - previous != pd.Timedelta(minutes=5):
-            keep.extend(_solve_segment(data, segment, size))
-            segment.clear()
-        segment.append(group)
-        previous = ts
-    if segment:
-        keep.extend(_solve_segment(data, segment, size))
+    keep.extend(_select_from_history(data, groups, size))
     return data.loc[keep].sort_values('end_datetime').reset_index(drop=True)

@@ -29,12 +29,12 @@ class TrackingCropsTest(unittest.TestCase):
                                        crop_role=role, is_positive=1, tile_folder=name))
                 tracking.append(dict(path=name, pred_x_global=x, pred_y_global=100, pred_x=100, pred_y=100))
         c, t = pd.DataFrame(candidates), pd.DataFrame(tracking)
-        result = select_sequence(c, t, 224, 'history')
+        result = select_sequence(c, t, 224)
         self.assertEqual(result.crop_role.iloc[1], 'south')
         self.assertEqual(result.support.iloc[1], 1)
         self.assertEqual(result.selection.iloc[2], 'history_start')
         self.assertIn(result.pred_x_global.iloc[2], (55, 56))
-        pd.testing.assert_frame_equal(select_sequence(c.iloc[:6], t.iloc[:6], 224, 'history'), result.iloc[:2])
+        pd.testing.assert_frame_equal(select_sequence(c.iloc[:6], t.iloc[:6], 224), result.iloc[:2])
 
     def test_geometry_and_edge_deduplication(self):
         row = dict(end_datetime=pd.Timestamp("2026-03-16"), tile_offset_x=0, tile_offset_y=0,
@@ -63,15 +63,3 @@ class TrackingCropsTest(unittest.TestCase):
                                   tile_folder=[""], is_positive=[0], crop_role=["center"]))
         result = select_sequence(group, pd.DataFrame(columns=["path"]), 224)
         self.assertEqual(result.selection.tolist(), ["negative"])
-
-    def test_temporal_fallback_needs_two_anchors(self):
-        rows, preds = [], []
-        for step, positions in enumerate([(10, 100), (100, 101), (10, 102), (102, 103), (10, 104)]):
-            for role, x in zip(['center', 'east'], positions):
-                name = f'{step}_{role}'
-                rows.append(dict(end_datetime=pd.Timestamp('2020-01-01') + pd.Timedelta(minutes=5*step),
-                                 crop_role=role, is_positive=1, tile_folder=name))
-                preds.append(dict(path=name, pred_x_global=x, pred_y_global=100, pred_x=100, pred_y=100))
-        result = select_sequence(pd.DataFrame(rows), pd.DataFrame(preds), 224)
-        self.assertEqual(result.selection.iloc[2], 'temporal_fallback')
-        self.assertEqual(result.crop_role.iloc[[0, 2, 4]].tolist(), ['center', 'east', 'center'])

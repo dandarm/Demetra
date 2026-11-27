@@ -32,3 +32,5 @@ def test_documented_entrypoints_expose_help() -> None:
         )
         assert completed.returncode == 0, completed.stderr
         assert "usage:" in completed.stdout.lower()
+        assert "--tracking-extra-crops" in completed.stdout
+        assert "--tracking-selection" not in completed.stdout
